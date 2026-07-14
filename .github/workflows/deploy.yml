@@ -1,0 +1,184 @@
+name: Deploy Semana 08
+
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+env:
+  PRODUCER_IMAGE_REPOSITORY: ${{ secrets.DOCKERHUB_USERNAME }}/guias-productor-service
+  PRODUCER_IMAGE_LATEST: ${{ secrets.DOCKERHUB_USERNAME }}/guias-productor-service:latest
+  PRODUCER_IMAGE_SHA: ${{ secrets.DOCKERHUB_USERNAME }}/guias-productor-service:${{ github.sha }}
+  CONSUMER_IMAGE_REPOSITORY: ${{ secrets.DOCKERHUB_USERNAME }}/guias-consumidor-service
+  CONSUMER_IMAGE_LATEST: ${{ secrets.DOCKERHUB_USERNAME }}/guias-consumidor-service:latest
+  CONSUMER_IMAGE_SHA: ${{ secrets.DOCKERHUB_USERNAME }}/guias-consumidor-service:${{ github.sha }}
+  DEPLOY_PATH: /home/ec2-user/cloudnativeapp_semana08
+
+jobs:
+  build-test-deploy:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Configurar Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: maven
+
+      - name: Dar permisos al wrapper
+        run: chmod +x mvnw
+
+      - name: Ejecutar build y pruebas
+        run: ./mvnw clean test package
+
+      - name: Iniciar sesion en Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Construir imagen productor
+        run: docker build -f ms-guias-productor/Dockerfile -t $PRODUCER_IMAGE_LATEST -t $PRODUCER_IMAGE_SHA ms-guias-productor
+
+      - name: Construir imagen consumidor
+        run: docker build -f ms-guias-consumidor/Dockerfile -t $CONSUMER_IMAGE_LATEST -t $CONSUMER_IMAGE_SHA ms-guias-consumidor
+
+      - name: Publicar imagen productor
+        run: |
+          docker push $PRODUCER_IMAGE_LATEST
+          docker push $PRODUCER_IMAGE_SHA
+
+      - name: Publicar imagen consumidor
+        run: |
+          docker push $CONSUMER_IMAGE_LATEST
+          docker push $CONSUMER_IMAGE_SHA
+
+      - name: Desplegar en EC2 por SSH
+        uses: appleboy/ssh-action@v1.2.0
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            DEPLOY_PATH="${{ env.DEPLOY_PATH }}"
+            mkdir -p "$DEPLOY_PATH"
+
+            if ! mountpoint -q /mnt/efs; then
+              echo "ERROR: EFS no esta montado en /mnt/efs"
+              exit 1
+            fi
+
+            sudo mkdir -p /mnt/efs/guias
+            sudo chown -R ec2-user:ec2-user /mnt/efs/guias
+
+            cd "$DEPLOY_PATH"
+
+            cat > docker-compose.ec2.yml <<'EOF'
+            services:
+              rabbitmq:
+                image: rabbitmq:3-management
+                container_name: rabbitmq
+                restart: unless-stopped
+                ports:
+                  - "5672:5672"
+                  - "15672:15672"
+                environment:
+                  RABBITMQ_DEFAULT_USER: ${RABBITMQ_USER:-guest}
+                  RABBITMQ_DEFAULT_PASS: ${RABBITMQ_PASS:-guest}
+                volumes:
+                  - rabbitmq-data:/var/lib/rabbitmq
+                networks:
+                  - cloudnative-net
+
+              guias-productor-service:
+                image: ${GUIAS_PRODUCTOR_IMAGE}
+                container_name: guias-productor-service
+                restart: unless-stopped
+                depends_on:
+                  - rabbitmq
+                ports:
+                  - "8080:8080"
+                environment:
+                  SERVER_PORT: 8080
+                  DB_URL: ${DB_URL}
+                  DB_USERNAME: ${DB_USERNAME}
+                  DB_PASSWORD: ${DB_PASSWORD}
+                  ORACLE_WALLET_PATH: /app/wallet
+                  JWT_ISSUER_URI: ${JWT_ISSUER_URI}
+                  JWT_AUDIENCE: ${JWT_AUDIENCE}
+                  RABBITMQ_HOST: rabbitmq
+                  RABBITMQ_PORT: 5672
+                  RABBITMQ_USER: ${RABBITMQ_USER:-guest}
+                  RABBITMQ_PASS: ${RABBITMQ_PASS:-guest}
+                  AWS_REGION: ${AWS_REGION}
+                  AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID}
+                  AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY}
+                  AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN}
+                  AWS_S3_BUCKET_NAME: ${AWS_S3_BUCKET_NAME}
+                  GUIAS_EFS_PATH: ${GUIAS_EFS_PATH:-/app/efs/guias}
+                volumes:
+                  - /mnt/efs:/app/efs
+                  - /home/ec2-user/wallets/Wallet_cloudnativeapp:/app/wallet:ro
+                networks:
+                  - cloudnative-net
+
+              guias-consumidor-service:
+                image: ${GUIAS_CONSUMIDOR_IMAGE}
+                container_name: guias-consumidor-service
+                restart: unless-stopped
+                depends_on:
+                  - rabbitmq
+                ports:
+                  - "8081:8081"
+                environment:
+                  SERVER_PORT: 8081
+                  DB_URL: ${DB_URL}
+                  DB_USERNAME: ${DB_USERNAME}
+                  DB_PASSWORD: ${DB_PASSWORD}
+                  ORACLE_WALLET_PATH: /app/wallet
+                  JWT_ISSUER_URI: ${JWT_ISSUER_URI}
+                  JWT_AUDIENCE: ${JWT_AUDIENCE}
+                  RABBITMQ_HOST: rabbitmq
+                  RABBITMQ_PORT: 5672
+                  RABBITMQ_USER: ${RABBITMQ_USER:-guest}
+                  RABBITMQ_PASS: ${RABBITMQ_PASS:-guest}
+                volumes:
+                  - /home/ec2-user/wallets/Wallet_cloudnativeapp:/app/wallet:ro
+                networks:
+                  - cloudnative-net
+
+            networks:
+              cloudnative-net:
+                name: cloudnative-net
+
+            volumes:
+              rabbitmq-data:
+            EOF
+
+            cat > .env <<'EOF'
+            GUIAS_PRODUCTOR_IMAGE=${{ env.PRODUCER_IMAGE_LATEST }}
+            GUIAS_CONSUMIDOR_IMAGE=${{ env.CONSUMER_IMAGE_LATEST }}
+            DB_URL=${{ secrets.DB_URL }}
+            DB_USERNAME=${{ secrets.DB_USERNAME }}
+            DB_PASSWORD=${{ secrets.DB_PASSWORD }}
+            AWS_REGION=${{ secrets.AWS_REGION }}
+            AWS_ACCESS_KEY_ID=${{ secrets.AWS_ACCESS_KEY_ID }}
+            AWS_SECRET_ACCESS_KEY=${{ secrets.AWS_SECRET_ACCESS_KEY }}
+            AWS_SESSION_TOKEN=${{ secrets.AWS_SESSION_TOKEN }}
+            AWS_S3_BUCKET_NAME=${{ secrets.AWS_S3_BUCKET_NAME }}
+            GUIAS_EFS_PATH=/app/efs/guias
+            JWT_ISSUER_URI=${{ secrets.JWT_ISSUER_URI }}
+            JWT_AUDIENCE=${{ secrets.JWT_AUDIENCE }}
+            RABBITMQ_USER=${{ secrets.RABBITMQ_USER }}
+            RABBITMQ_PASS=${{ secrets.RABBITMQ_PASS }}
+            EOF
+
+            echo "${{ secrets.DOCKERHUB_TOKEN }}" | docker login -u "${{ secrets.DOCKERHUB_USERNAME }}" --password-stdin >/dev/null 2>&1
+            docker compose -f docker-compose.ec2.yml pull
+            docker compose -f docker-compose.ec2.yml up -d --remove-orphans
+            docker compose -f docker-compose.ec2.yml ps
